@@ -25,6 +25,10 @@
   .btn-preset.active { background: #3B82F6; border-color: #3B82F6; color: #fff; }
   .btn-light { background: #fff; color: #0F172A; }
   .btn-primary { background: #3B82F6; color: #fff; border-color: #3B82F6; }
+  .sync { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,.25); color: #CBD5E1; }
+  .sync.ok { color: #86EFAC; border-color: rgba(134,239,172,.5); }
+  .sync.busy { color: #FDE68A; border-color: rgba(253,230,138,.5); }
+  .sync.bad { color: #FCA5A5; border-color: rgba(252,165,165,.6); }
   #projSelect { font: inherit; font-weight: 600; padding: 7px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,.3); background: #1E293B; color: #fff; min-width: 180px; }
   .proj-meta { font-size: 11.5px; color: #64748B; margin-left: 6px; font-weight: 500; }
   td input.who-in { width: 100%; font: inherit; font-size: 11.5px; color: #475569; padding: 2px 6px; margin-top: 3px; border: 1px dashed #CBD5E1; border-radius: 5px; background: #F8FAFC; }
@@ -144,6 +148,8 @@
     <p>项目启动前填写前置参数 → 自动反推各环节日产出、所需人力、人均 KPI、缺口与瓶颈</p>
   </div>
   <div class="actions">
+    <span id="syncBadge" class="sync local">仅本机保存</span>
+    <button class="btn-primary" id="shareBtn" style="display:none">开启团队同步</button>
     <select id="projSelect" title="切换项目"></select>
     <button class="btn-primary" id="newBtn">＋ 新建项目</button>
     <button class="btn-preset" id="renameBtn">重命名</button>
@@ -348,8 +354,8 @@ function makeProject(tpl, name, mode) {
 }
 
 function save() {
-  if (state) state.updated = Date.now();
   localStorage.setItem("sopCalcV2", JSON.stringify(store));
+  if (typeof cloudPush === "function") cloudPush();
 }
 
 function switchProject(id) {
@@ -896,22 +902,128 @@ $("importFile").addEventListener("change", async (e) => {
   e.target.value = "";
 });
 
-// —— 初始化 ——
-const saved = JSON.parse(localStorage.getItem("sopCalcV2") || "null");
-if (saved && saved.projects && Object.keys(saved.projects).length) {
-  store = saved;
-  Object.values(store.projects).forEach((pr) => {
+// —— 团队云同步（Supabase）——
+// 部署时填入 Supabase 项目的 URL 和 anon key；留空则只保存在本机浏览器
+const CLOUD = { url: "", anonKey: "" };
+const cloudOn = () => !!(CLOUD.url && CLOUD.anonKey);
+let teamKey = new URLSearchParams(location.hash.slice(1)).get("k");
+let lastSynced = null;   // 上次与云端一致的 projects JSON
+let lastRemoteAt = null; // 云端 updated_at
+let pushTimer = null;
+let pushing = false;
+
+const hhmm = () => new Date().toTimeString().slice(0, 5);
+function setSync(text, cls) {
+  const b = $("syncBadge");
+  b.textContent = text;
+  b.className = "sync " + cls;
+}
+async function rpc(fn, body) {
+  const res = await fetch(`${CLOUD.url}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { apikey: CLOUD.anonKey, Authorization: `Bearer ${CLOUD.anonKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+function migrate(s) {
+  Object.values(s.projects).forEach((pr) => {
+    pr.p = pr.p || {}; pr.staff = pr.staff || {}; pr.who = pr.who || {};
     PARAMS.forEach((p) => { if (pr.p[p[0]] === undefined) pr.p[p[0]] = p[pr.tpl === "dys" ? 6 : 5]; });
     pr.salary = pr.salary || {};
     if (!pr.mode) pr.mode = pr.tpl === "njr" ? "ecom" : "agency";
-    ROLES.forEach((r) => { if (pr.salary[r.key] === undefined) pr.salary[r.key] = r.salary; });
+    ROLES.forEach((r) => {
+      if (pr.salary[r.key] === undefined) pr.salary[r.key] = r.salary;
+      if (pr.staff[r.key] === undefined) pr.staff[r.key] = 0;
+    });
   });
-  switchProject(store.current in store.projects ? store.current : Object.keys(store.projects)[0]);
-} else {
-  const a = uid(); store.projects[a] = makeProject("njr", "示例项目A（自营带货）", "ecom");
-  const b = uid(); store.projects[b] = makeProject("dys", "示例项目B（代运营）");
-  switchProject(a);
+  return s;
 }
+function cloudPush() {
+  if (!cloudOn() || !teamKey) return;
+  const json = JSON.stringify(store.projects);
+  if (json === lastSynced) return;
+  setSync("保存中…", "busy");
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(async () => {
+    const snapshot = JSON.stringify(store.projects);
+    pushing = true;
+    try {
+      lastRemoteAt = await rpc("save_store", { p_key: teamKey, p_data: { projects: store.projects } });
+      lastSynced = snapshot;
+      setSync(`已同步 ${hhmm()}`, "ok");
+    } catch (e) {
+      setSync("同步失败，稍后自动重试", "bad");
+      setTimeout(cloudPush, 8000);
+    } finally { pushing = false; }
+  }, 1200);
+}
+async function cloudPull(force) {
+  if (!cloudOn() || !teamKey) return false;
+  if (!force && (pushing || JSON.stringify(store.projects) !== lastSynced)) return true; // 本地有未保存修改时不覆盖
+  const rows = await rpc("get_store", { p_key: teamKey });
+  const row = rows && rows[0];
+  if (!row) return false;
+  if (!force && row.updated_at === lastRemoteAt) return true;
+  lastRemoteAt = row.updated_at;
+  const keep = store.current;
+  store = migrate({ projects: row.data.projects || {}, current: keep });
+  lastSynced = JSON.stringify(store.projects);
+  const ids = Object.keys(store.projects);
+  if (ids.length) switchProject(store.current in store.projects ? store.current : ids[0]);
+  setSync(`已同步 ${hhmm()}`, "ok");
+  return true;
+}
+async function startTeam() {
+  const arr = new Uint8Array(18);
+  crypto.getRandomValues(arr);
+  teamKey = [...arr].map((b) => b.toString(36).padStart(2, "0")).join("").slice(0, 24);
+  history.replaceState(null, "", `${location.pathname}#k=${teamKey}`);
+  lastSynced = null;
+  cloudPush();
+  renderShare();
+}
+function renderShare() {
+  const btn = $("shareBtn");
+  if (!cloudOn()) { btn.style.display = "none"; setSync("仅本机保存", "local"); return; }
+  btn.style.display = "";
+  btn.textContent = teamKey ? "复制团队链接" : "开启团队同步";
+}
+$("shareBtn").addEventListener("click", async () => {
+  if (!teamKey) {
+    if (!confirm("开启后，当前所有项目会保存到团队空间，拿到团队链接的人都能查看和修改。继续？")) return;
+    await startTeam();
+  }
+  await navigator.clipboard.writeText(location.href);
+  $("toast").textContent = "团队链接已复制，发给同事即可";
+  $("toast").classList.add("show");
+  setTimeout(() => { $("toast").classList.remove("show"); $("toast").textContent = "已复制到剪贴板"; }, 1800);
+});
+setInterval(() => { if (!document.hidden) cloudPull(false).catch(() => setSync("离线，修改暂存本机", "bad")); }, 20000);
+window.addEventListener("focus", () => cloudPull(false).catch(() => {}));
+
+// —— 初始化 ——
+(async () => {
+  const saved = JSON.parse(localStorage.getItem("sopCalcV2") || "null");
+  if (saved && saved.projects && Object.keys(saved.projects).length) {
+    store = migrate(saved);
+  } else {
+    const a = uid(); store.projects[a] = makeProject("njr", "示例项目A（自营带货）", "ecom");
+    const b = uid(); store.projects[b] = makeProject("dys", "示例项目B（代运营）");
+    store.current = a;
+  }
+  renderShare();
+  if (cloudOn() && teamKey) {
+    setSync("加载团队数据…", "busy");
+    try {
+      const found = await cloudPull(true);
+      if (!found) { lastSynced = null; cloudPush(); }
+      if (found) return;
+    } catch (e) { setSync("离线，显示本机数据", "bad"); }
+  }
+  switchProject(store.current in store.projects ? store.current : Object.keys(store.projects)[0]);
+})();
 </script>
 </body>
 </html>
